@@ -3,7 +3,6 @@
 
 #include <QObject>
 #include <QString>
-#include <QTimer>
 #include <QFutureWatcher>
 
 #include "../communication/modbusbus.h"
@@ -21,21 +20,19 @@ public:
 
     ~WaterCollector() override;
 
-    bool start();
+    bool collect();
     void stop();
 
 signals:
     void dataReady(const WaterData &data);
 
 private:
-    void collect();
 
     ModbusBus m_bus;
 
     DoSensor m_doSensor;
     PhSensor m_phSensor;
 
-    QTimer m_timer;
     QFutureWatcher<WaterData> m_watcher;
 
     bool m_running = false;

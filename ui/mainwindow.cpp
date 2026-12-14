@@ -1,241 +1,147 @@
 #include "mainwindow.h"
-#include "../inference/fishdetector.h"
+#include "../config/systemconfig.h"
 
-#include <QLabel>
-#include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QLabel>
 #include <QPixmap>
 #include <QResizeEvent>
 #include <QSizePolicy>
+#include <QVBoxLayout>
+#include <QVariant>
 
-MainWindow::MainWindow(
-    const QString &port,
-    QWidget *parent
-)
-    : QWidget(parent),
-      m_collector(port)
+namespace
 {
-    setWindowTitle("鱼缸水质与摄像头监测");
+QString timeText(const QDateTime &date)
+{
+    return date.isValid() ? date.toString("HH:mm:ss") : QStringLiteral("--:--:--");
+}
+
+QLabel *addLabel(QVBoxLayout *layout, const QString &text, const char *role)
+{
+    QLabel *label = new QLabel(text);
+    label->setTextFormat(Qt::PlainText);
+    label->setProperty("role", QString::fromLatin1(role));
+    label->setWordWrap(true);
+    layout->addWidget(label);
+    return label;
+}
+}
+
+MainWindow::MainWindow(const QString &port, QWidget *parent)
+    : QWidget(parent), m_controller(port)
+{
+    setWindowTitle("鱼缸缺氧监测与增氧控制");
     resize(1100, 650);
-
-    // 左侧视频区域
-    m_video = new QLabel("等待首次推理...", this);
-
-    m_video->setAlignment(Qt::AlignCenter);
-    m_video->setMinimumSize(320, 240);
-
-    m_video->setSizePolicy(
-        QSizePolicy::Ignored,
-        QSizePolicy::Expanding
-    );
-
-    // 右侧水质参数
-    m_temperature = new QLabel("水温：-- ℃", this);
-    m_oxygen = new QLabel("溶解氧：-- mg/L", this);
-    m_ph = new QLabel("pH：--", this);
-    m_time = new QLabel("等待接收数据", this);
-
-    m_time->setWordWrap(true);
-
-    // 底部统一状态
-    m_status = new QLabel(this);
-    m_status->setWordWrap(true);
-
-    // 右侧参数布局
-    QVBoxLayout *dataLayout = new QVBoxLayout;
-
-    dataLayout->setSpacing(20);
-    dataLayout->addWidget(m_temperature);
-    dataLayout->addWidget(m_oxygen);
-    dataLayout->addWidget(m_ph);
-    dataLayout->addStretch();
-    dataLayout->addWidget(m_time);
-
-    // 左侧视频、右侧参数
-    QHBoxLayout *contentLayout = new QHBoxLayout;
-
-    contentLayout->setSpacing(20);
-    contentLayout->addWidget(m_video, 2);
-    contentLayout->addLayout(dataLayout, 1);
-
-    QVBoxLayout *rootLayout = new QVBoxLayout(this);
-
-    rootLayout->setContentsMargins(16, 16, 16, 16);
-    rootLayout->setSpacing(12);
-
-    rootLayout->addLayout(contentLayout, 1);
-    rootLayout->addWidget(m_status);
 
     setStyleSheet(
         "QWidget { background: #10243a; }"
-        "QLabel { color: white; font-size: 22px; }"
+        "QLabel { color: #f3f8ff; font-size: 18px; }"
+        "QLabel[role='section'] { color: #66dbcd; font-size: 16px; font-weight: bold; }"
+        "QLabel[role='meta'] { color: #afc4d8; font-size: 14px; }"
+        "QLabel[role='value'] { font-size: 22px; font-weight: bold; }"
+        "QLabel[role='status'] { color: #ffd166; font-size: 16px; }"
     );
 
-    m_video->setStyleSheet(
-        "background: black;"
-        "color: #afc4d8;"
-    );
+    QVBoxLayout *root = new QVBoxLayout(this);
+    root->setContentsMargins(16, 16, 16, 16);
+    root->setSpacing(12);
+    QHBoxLayout *content = new QHBoxLayout;
+    content->setSpacing(20);
+    root->addLayout(content, 1);
 
-    m_time->setStyleSheet(
-        "color: #afc4d8;"
-        "font-size: 15px;"
-    );
+    QVBoxLayout *left = new QVBoxLayout;
+    content->addLayout(left, 2);
+    m_video = new QLabel("等待第一帧图像", this);
+    m_video->setAlignment(Qt::AlignCenter);
+    m_video->setMinimumSize(320, 240);
+    m_video->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    m_video->setStyleSheet("background: #050e18; color: #afc4d8;");
+    left->addWidget(m_video, 1);
+    m_frameTime = addLabel(left, "每分钟更新图像和水质", "meta");
 
-    m_status->setStyleSheet(
-        "color: #ffd166;"
-        "font-size: 16px;"
-    );
+    QVBoxLayout *right = new QVBoxLayout;
+    right->setSpacing(8);
+    content->addLayout(right, 1);
+    addLabel(right, "实时水质", "section");
+    m_water = addLabel(right, "水温  -- ℃\n溶解氧  -- mg/L\npH  --", "text");
+    m_waterTime = addLabel(right, "等待本轮采集", "meta");
 
-    m_waterState = "等待数据";
-    m_cameraState = "等待画面";
+    right->addStretch();
+    addLabel(right, "最近一次模型推理", "section");
+    m_ratio = addLabel(right, "缺氧比例  --", "value");
+    m_counts = addLabel(right, QString("养殖总数  %1 条").arg(SystemConfig::FishCount), "text");
+    m_detectionTime = addLabel(right, "等待有效检测", "meta");
 
-    FishDetector *detector = new FishDetector(this);
+    right->addStretch();
+    addLabel(right, "水泵控制", "section");
+    m_output = addLabel(right, "正在申请 GPIO12", "value");
+    m_timing = addLabel(right, "--:--", "meta");
+    addLabel(right, "显示控制输出，未接入水泵运行反馈", "meta");
+    m_status = addLabel(root, "正在初始化采集设备", "status");
 
-    // 摄像头只更新推理缓存，保留屏幕上最近一次完成的结果。
-    connect(&m_camera, &Camera::frameReady,
-            detector, &FishDetector::updateFrame);
-
-    connect(&m_camera, &Camera::errorOccurred,
-            detector, &FishDetector::cameraFailed);
-
-    // 复用水质采集的 5 秒周期。
-    connect(&m_collector, &WaterCollector::dataReady,
-            detector, &FishDetector::detect);
-
-    connect(
-        detector,
-        &FishDetector::resultReady,
-        this,
-        [this](const QImage &image,
-               const WaterData &data,
-               const QString &report)
-        {
-            // 在同一次界面更新中显示原帧、检测框和对应的水质。
-            updateData(data);
-            updateFrame(image);
-            m_time->setText(m_time->text() + "\n\n" + report);
-        }
-    );
-
-    connect(detector, &FishDetector::statusChanged,
-            m_status, &QLabel::setText);
-
-    // 启动水质采集
-    if (!m_collector.start())
+    connect(&m_controller, &PumpController::waterReady, this, &MainWindow::updateData);
+    connect(&m_controller, &PumpController::imageReady, this, &MainWindow::updateFrame);
+    connect(&m_controller, &PumpController::detectionReady, this, &MainWindow::updateDetection);
+    connect(&m_controller, &PumpController::statusChanged, m_status, &QLabel::setText);
+    connect(&m_controller, &PumpController::pumpChanged, this,
+            [this](const QString &output, const QString &timing)
     {
-        m_waterState = "串口打开失败";
-    }
+        m_output->setText(output);
+        m_timing->setText(timing);
+    });
 
-    updateStatus();
-
-    // 启动编号0的IMX219摄像头
-    m_camera.start(0);
+    m_controller.start();
 }
 
-void MainWindow::updateData(const WaterData &data)
+void MainWindow::updateData(const WaterData &water)
 {
-    const bool temperatureOk =
-        data.doData.temperatureValid();
+    const auto &probe = water.doData;
+    const QString temperature = probe.temperatureValid()
+        ? QString::number(probe.temperatureC, 'f', 1) : QStringLiteral("--");
+    const QString oxygen = probe.oxygenValid()
+        ? QString::number(probe.oxygenMgL, 'f', 2) : QStringLiteral("--");
+    const QString ph = water.phData.isValid()
+        ? QString::number(water.phData.ph, 'f', 2) : QStringLiteral("--");
 
-    const bool oxygenOk =
-        data.doData.oxygenValid();
-
-    const bool phOk =
-        data.phData.isValid();
-
-    m_temperature->setText(
-        QString("水温：%1 ℃").arg(
-            temperatureOk
-                ? QString::number(
-                      data.doData.temperatureC, 'f', 1)
-                : "--"
-        )
-    );
-
-    m_oxygen->setText(
-        QString("溶解氧：%1 mg/L").arg(
-            oxygenOk
-                ? QString::number(
-                      data.doData.oxygenMgL, 'f', 2)
-                : "--"
-        )
-    );
-
-    m_ph->setText(
-        QString("pH：%1").arg(
-            phOk
-                ? QString::number(
-                      data.phData.ph, 'f', 2)
-                : "--"
-        )
-    );
-
-    m_time->setText(
-        QString(
-            "DO/水温接收时间：%1\n"
-            "pH接收时间：%2"
-        )
-        .arg(
-            data.doReadAt.isValid()
-                ? data.doReadAt.toString("HH:mm:ss")
-                : "--"
-        )
-        .arg(
-            data.phReadAt.isValid()
-                ? data.phReadAt.toString("HH:mm:ss")
-                : "--"
-        )
-    );
-
-    m_waterState =
-        temperatureOk && oxygenOk && phOk
-            ? "采集成功"
-            : "存在无效数据";
-
-    updateStatus();
+    m_water->setText(QString("水温  %1 ℃\n溶解氧  %2 mg/L\npH  %3")
+                     .arg(temperature).arg(oxygen).arg(ph));
+    m_waterTime->setText(QString("DO / 水温 %1    pH %2")
+                         .arg(timeText(water.doReadAt)).arg(timeText(water.phReadAt)));
 }
 
-void MainWindow::updateFrame(const QImage &image)
+void MainWindow::updateDetection(const DetectionResult &result)
+{
+    const int count = SystemConfig::FishCount;
+    const bool valid = result.total() > 0 && result.total() <= count;
+    m_counts->setText(QString("养殖  %1 条    检出  %2 条\n正常  %3 条    缺氧  %4 条")
+                      .arg(count).arg(result.total())
+                      .arg(result.normalCount).arg(result.hypoxiaCount));
+    m_ratio->setText(valid
+        ? QString("缺氧比例  %1%").arg(100.0 * result.hypoxiaCount / count, 0, 'f', 1)
+        : QStringLiteral("缺氧比例  待确认"));
+    m_detectionTime->setText(QString("推理帧 %1    耗时 %2 ms")
+                              .arg(timeText(result.frameTime)).arg(result.elapsedMs));
+}
+
+void MainWindow::updateFrame(const QImage &image, const QDateTime &time, bool annotated)
 {
     m_lastFrame = image;
-
+    m_frameTime->setText((annotated ? "检测画面  " : "采集原图  ")
+                         + timeText(time));
     renderVideo();
-
-    if (m_cameraState != "显示中")
-    {
-        m_cameraState = "显示中";
-        updateStatus();
-    }
 }
 
 void MainWindow::renderVideo()
 {
-    if (m_lastFrame.isNull())
+    if (!m_lastFrame.isNull())
     {
-        return;
+        m_video->setPixmap(QPixmap::fromImage(m_lastFrame).scaled(
+            m_video->contentsRect().size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
     }
-
-    m_video->setPixmap(
-        QPixmap::fromImage(m_lastFrame).scaled(
-            m_video->contentsRect().size(),
-            Qt::KeepAspectRatio,
-            Qt::SmoothTransformation
-        )
-    );
-}
-
-void MainWindow::updateStatus()
-{
-    m_status->setText(
-        QString("水质：%1    摄像头：%2")
-            .arg(m_waterState)
-            .arg(m_cameraState)
-    );
 }
 
 void MainWindow::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
-
     renderVideo();
 }

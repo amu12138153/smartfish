@@ -33,3 +33,11 @@ QMAKE_RPATHDIR += $$ORT_DIR/lib
 
 HEADERS += inference/fishdetector.h
 SOURCES += inference/fishdetector.cpp
+
+HEADERS += config/systemconfig.h
+HEADERS += data/detectionresult.h
+HEADERS += control/pumpcontroller.h
+HEADERS += hardware/pumpdriver.h
+
+SOURCES += control/pumpcontroller.cpp
+SOURCES += hardware/pumpdriver.cpp

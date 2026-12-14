@@ -1,9 +1,11 @@
 #include "fishdetector.h"
+#include "../config/systemconfig.h"
 
 #include <onnxruntime_c_api.h>
 
 #include <QDebug>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFont>
 #include <QPainter>
@@ -21,11 +23,6 @@ namespace
 {
 constexpr int INPUT_SIZE = 640;
 constexpr int DETECTION_COUNT = 300;
-constexpr float CONFIDENCE_THRESHOLD = 0.52f;
-constexpr int HYPOXIA_LIMIT = 5;
-constexpr int MAX_FRAME_AGE_MS = 1000;
-constexpr int MAX_WATER_AGE_MS = 5000;
-
 // RGB 双线性缩放到 640x640，直接写入 NCHW，不补黑边。
 void preprocessImage(const QImage &image, std::vector<float> &tensor)
 {
@@ -69,14 +66,6 @@ void preprocessImage(const QImage &image, std::vector<float> &tensor)
     }
 }
 
-bool isFresh(const QDateTime &received, const QDateTime &now)
-{
-    if (!received.isValid())
-        return false;
-
-    const qint64 age = received.msecsTo(now);
-    return age >= 0 && age <= MAX_WATER_AGE_MS;
-}
 } // namespace
 
 // 仅后台任务使用推理引擎。张量引用下方缓冲区，加载后不再调整其容量。
@@ -190,7 +179,7 @@ struct FishDetector::Engine
                        outputNames, 3, tensors + 3));
     }
 
-    void annotate(Result &result) const
+    void annotate(DetectionResult &result) const
     {
         QPainter painter(&result.image);
         if (!painter.isActive())
@@ -210,7 +199,7 @@ struct FishDetector::Engine
                 (label != 0 && label != 1))
                 throw std::runtime_error("Invalid detection output");
 
-            if (score < CONFIDENCE_THRESHOLD)
+            if (score < SystemConfig::Confidence)
                 continue;
 
             const float *box = boxes[i];
@@ -247,8 +236,12 @@ struct FishDetector::Engine
 
 FishDetector::FishDetector(QObject *parent) : QObject(parent)
 {
-    connect(&m_watcher, &QFutureWatcher<Result>::finished,
-            this, &FishDetector::onFinished);
+    connect(&m_watcher, &QFutureWatcher<DetectionResult>::finished, this, [this]()
+    {
+        m_busy = false;
+        const DetectionResult result = m_watcher.result();
+        emit resultReady(result);
+    });
 }
 
 FishDetector::~FishDetector()
@@ -258,87 +251,24 @@ FishDetector::~FishDetector()
         m_watcher.waitForFinished();
 }
 
-void FishDetector::updateFrame(const QImage &image)
+bool FishDetector::detect(const QImage &image, const WaterData &data,
+                          const QDateTime &frameTime)
 {
-    if (image.isNull())
-        return;
-
-    m_cameraFailed = false;
-    m_latestFrame = image;
-    m_frameTime = QDateTime::currentDateTime();
-    m_frameAge.start();
-}
-
-void FishDetector::cameraFailed(const QString &message)
-{
-    m_cameraFailed = true;
-    m_latestFrame = QImage();
-    m_frameAge.invalidate();
-    qWarning().noquote() << message;
-    reportError("摄像头异常，详见终端日志");
-}
-
-void FishDetector::reportError(const QString &message)
-{
-    m_warning = message;
-    emit statusChanged(message + (m_hasResult
-        ? "，当前状态待确认，保留上次结果"
-        : "，等待首次有效推理"));
-}
-
-void FishDetector::detect(const WaterData &data)
-{
-    // Camera::fail 会停止采集，收到新帧前保留摄像头故障提示。
-    if (m_cameraFailed)
-        return;
-
-    if (!data.doData.oxygenValid() || !data.doData.temperatureValid() ||
-        !data.phData.isValid())
-    {
-        reportError("本轮水质数据无效");
-        return;
-    }
-
-    const QDateTime now = QDateTime::currentDateTime();
-    if (!isFresh(data.doReadAt, now) || !isFresh(data.phReadAt, now))
-    {
-        reportError("水质数据已过期");
-        return;
-    }
-
-    if (m_latestFrame.isNull() || !m_frameAge.isValid() ||
-        m_frameAge.elapsed() > MAX_FRAME_AGE_MS)
-    {
-        reportError("等待有效摄像头画面");
-        return;
-    }
-
-    // 只允许一轮推理使用引擎，慢于采集周期时跳过新任务。
-    if (m_busy)
-    {
-        reportError("上一轮推理尚未完成，本轮跳过");
-        return;
-    }
+    if (m_busy || image.isNull())
+        return false;
 
     m_busy = true;
-    m_warning.clear();
-
-    const QImage frame = m_latestFrame;
-    const WaterData water = data;
-    const QDateTime time = m_frameTime;
-
-    emit statusChanged("正在进行缺氧行为推理...");
-    m_watcher.setFuture(QtConcurrent::run([this, frame, water, time]()
+    m_watcher.setFuture(QtConcurrent::run([this, image, data, frameTime]()
     {
-        return runInference(frame, water, time);
+        return runInference(image, data, frameTime);
     }));
+    return true;
 }
 
-FishDetector::Result FishDetector::runInference(
+DetectionResult FishDetector::runInference(
     const QImage &image, const WaterData &data, const QDateTime &frameTime)
 {
-    Result result;
-    result.water = data;
+    DetectionResult result;
     result.frameTime = frameTime;
 
     QElapsedTimer timer;
@@ -370,56 +300,4 @@ FishDetector::Result FishDetector::runInference(
         result.error = "未知推理错误";
     }
     return result;
-}
-
-void FishDetector::onFinished()
-{
-    m_busy = false;
-    const Result result = m_watcher.result();
-
-    if (!result.error.isEmpty())
-    {
-        qWarning().noquote() << "推理失败" << result.error;
-        if (!m_cameraFailed)
-            reportError("推理失败，详见终端日志");
-        return;
-    }
-
-    // 仅显示判断结果，不发送任何设备控制指令。
-    QString pumpText;
-    if (result.normalCount + result.hypoxiaCount == 0)
-        pumpText = "未检测到鱼，状态待确认";
-    else if (result.hypoxiaCount > HYPOXIA_LIMIT)
-        pumpText = "需要开启水泵";
-    else
-        pumpText = "未达到开泵条件";
-
-    const QString report = QString(
-        "正常鱼：%1 条\n"
-        "缺氧鱼：%2 条\n"
-        "本帧判断：%3\n"
-        "图像时间：%4\n"
-        "推理耗时：%5 ms"
-    )
-    .arg(result.normalCount)
-    .arg(result.hypoxiaCount)
-    .arg(pumpText)
-    .arg(result.frameTime.toString("HH:mm:ss"))
-    .arg(result.elapsedMs);
-
-    qInfo().noquote()
-        << "\n========== 推理结果 =========="
-        << "\n水温：" << result.water.doData.temperatureC << "℃"
-        << "\n溶解氧：" << result.water.doData.oxygenMgL << "mg/L"
-        << "\npH：" << result.water.phData.ph
-        << "\n" << report
-        << "\n==============================";
-
-    m_hasResult = true;
-    emit resultReady(result.image, result.water, report);
-
-    if (!m_warning.isEmpty())
-        emit statusChanged(m_warning + "，当前显示最近完成的结果，当前状态待确认");
-    else
-        emit statusChanged("推理完成 " + QDateTime::currentDateTime().toString("HH:mm:ss"));
 }

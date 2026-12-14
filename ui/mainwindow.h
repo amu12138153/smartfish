@@ -2,10 +2,7 @@
 #define MAINWINDOW_H
 
 #include <QWidget>
-#include <QImage>
-
-#include "../acquisition/watercollector.h"
-#include "../camera/camera.h"
+#include "../control/pumpcontroller.h"
 
 class QLabel;
 class QResizeEvent;
@@ -13,35 +10,29 @@ class QResizeEvent;
 class MainWindow : public QWidget
 {
 public:
-    explicit MainWindow(
-        const QString &port,
-        QWidget *parent = nullptr
-    );
+    explicit MainWindow(const QString &port, QWidget *parent = nullptr);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
 
 private:
-    void updateData(const WaterData &data);
-    void updateFrame(const QImage &image);
-
+    void updateData(const WaterData &water);
+    void updateDetection(const DetectionResult &result);
+    void updateFrame(const QImage &image, const QDateTime &time, bool annotated);
     void renderVideo();
-    void updateStatus();
 
-    WaterCollector m_collector;
-    Camera m_camera;
-
-    QLabel *m_video;
-    QLabel *m_temperature;
-    QLabel *m_oxygen;
-    QLabel *m_ph;
-    QLabel *m_time;
-    QLabel *m_status;
-
+    PumpController m_controller;
     QImage m_lastFrame;
-
-    QString m_waterState;
-    QString m_cameraState;
+    QLabel *m_video;
+    QLabel *m_frameTime;
+    QLabel *m_water;
+    QLabel *m_waterTime;
+    QLabel *m_counts;
+    QLabel *m_ratio;
+    QLabel *m_detectionTime;
+    QLabel *m_output;
+    QLabel *m_timing;
+    QLabel *m_status;
 };
 
 #endif // MAINWINDOW_H

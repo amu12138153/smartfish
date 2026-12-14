@@ -17,6 +17,7 @@ public:
 
     void start(int cameraIndex = 0);
     void stop();
+    void requestFrame() { m_frameRequested = true; }
 
 signals:
     void frameReady(const QImage &image);
@@ -33,6 +34,7 @@ private:
 
     QTimer m_frameTimeout;
 
+    bool m_frameRequested = false;
     bool m_stopping = false;
     bool m_failed = false;
 };

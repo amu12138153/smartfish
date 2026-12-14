@@ -143,6 +143,7 @@ void Camera::start(int cameraIndex)
 
 void Camera::stop()
 {
+    m_frameRequested = false;
     m_stopping = true;
 
     m_frameTimeout.stop();
@@ -231,12 +232,16 @@ void Camera::readOutput()
         return;
     }
 
+    // 保持 CSI 流就绪，只在分钟采样或确认时解码下一张完整图像。
+    m_frameTimeout.start(5000);
+    if (!m_frameRequested)
+        return;
+
     QImage image;
 
     if (image.loadFromData(latestJpeg, "JPEG"))
     {
-        // 正常运行后，连续5秒无有效画面则报错
-        m_frameTimeout.start(5000);
+        m_frameRequested = false;
 
         emit frameReady(image);
     }

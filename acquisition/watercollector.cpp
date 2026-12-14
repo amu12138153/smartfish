@@ -14,15 +14,6 @@ WaterCollector::WaterCollector(
 {
     qRegisterMetaType<WaterData>("WaterData");
 
-    m_timer.setInterval(5000);
-
-    connect(
-        &m_timer,
-        &QTimer::timeout,
-        this,
-        &WaterCollector::collect
-    );
-
     connect(
         &m_watcher,
         &QFutureWatcher<WaterData>::finished,
@@ -44,33 +35,9 @@ WaterCollector::~WaterCollector()
     stop();
 }
 
-bool WaterCollector::start()
-{
-    if (m_running)
-    {
-        return true;
-    }
-
-    if (!m_bus.open())
-    {
-        return false;
-    }
-
-    m_running = true;
-
-    m_timer.start();
-
-    // 启动后立即采集一次
-    collect();
-
-    return true;
-}
-
 void WaterCollector::stop()
 {
     m_running = false;
-
-    m_timer.stop();
 
     // 等待当前采集结束，再释放串口
     if (m_busy)
@@ -83,11 +50,19 @@ void WaterCollector::stop()
     m_bus.close();
 }
 
-void WaterCollector::collect()
+bool WaterCollector::collect()
 {
-    if (!m_running || m_busy)
+    if (m_busy)
+        return false;
+
+    if (!m_running)
     {
-        return;
+        m_running = m_bus.open();
+        if (!m_running)
+        {
+            emit dataReady(WaterData());
+            return true;
+        }
     }
 
     m_busy = true;
@@ -123,4 +98,5 @@ void WaterCollector::collect()
             }
         )
     );
+    return true;
 }
